@@ -1,6 +1,5 @@
 """Tests for llm_review — unit tests only, no actual LLM calls."""
 
-import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,10 +10,19 @@ from llm_review.llm_review import (
     ClaudeRunner,
     CodexRunner,
     CopilotRunner,
+    LLMRunner,
     ReviewOrchestrator,
+    _parse_convergence,
     load_config,
     make_runner,
 )
+
+
+# All runner construction needs CLI availability patched out
+@pytest.fixture(autouse=True)
+def _skip_cli_check():
+    with patch.object(LLMRunner, "_check_available", return_value=True):
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -51,11 +59,20 @@ def test_make_runner_unknown():
 
 
 # ---------------------------------------------------------------------------
+# CLI availability check at init
+# ---------------------------------------------------------------------------
+
+def test_runner_init_raises_if_cli_missing():
+    with patch.object(LLMRunner, "_check_available", return_value=False):
+        with pytest.raises(RuntimeError, match="claude CLI not found"):
+            ClaudeRunner()
+
+
+# ---------------------------------------------------------------------------
 # Config loading
 # ---------------------------------------------------------------------------
 
 def test_load_config_none_no_default():
-    """When no config path given and no default file exists, returns empty dict."""
     with patch("llm_review.llm_review.Path.exists", return_value=False):
         assert load_config(None) == {}
 
@@ -74,6 +91,60 @@ def test_load_config_missing_file(tmp_path, capsys):
     result = load_config(missing)
     assert result == {}
     assert "not found" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Convergence parsing
+# ---------------------------------------------------------------------------
+
+def test_parse_convergence_yes():
+    converged, text = _parse_convergence("Revised doc\nCONVERGED=yes")
+    assert converged is True
+    assert text == "Revised doc"
+
+
+def test_parse_convergence_no():
+    converged, text = _parse_convergence("Revised doc\nCONVERGED=no\n- issue 1")
+    assert converged is False
+    assert text == "Revised doc"
+
+
+def test_parse_convergence_no_signal():
+    converged, text = _parse_convergence("Just some text")
+    assert converged is False
+    assert text == "Just some text"
+
+
+def test_parse_convergence_ignores_quoted_signal():
+    """CONVERGED=yes in document body (not last 5 lines) should be ignored."""
+    body = "The synthesizer said CONVERGED=yes in its output.\n" + "\n".join(
+        f"Line {i}" for i in range(10)
+    )
+    converged, text = _parse_convergence(body)
+    assert converged is False
+
+
+def test_parse_convergence_finds_signal_in_last_5_lines():
+    body = "Doc content\n\n\nCONVERGED=yes\n"
+    converged, text = _parse_convergence(body)
+    assert converged is True
+    assert text == "Doc content"
+
+
+# ---------------------------------------------------------------------------
+# Deduplicate reviewer names
+# ---------------------------------------------------------------------------
+
+def test_deduplicate_names_no_dupes():
+    reviewers = [ClaudeRunner(), CodexRunner()]
+    labels = ReviewOrchestrator._deduplicate_names(reviewers)
+    assert labels == ["claude", "codex"]
+
+
+def test_deduplicate_names_with_dupes():
+    reviewers = [ClaudeRunner(), ClaudeRunner(), CodexRunner()]
+    labels = ReviewOrchestrator._deduplicate_names(reviewers)
+    assert labels == ["claude_1", "claude_2", "codex"]
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +207,7 @@ def test_build_synthesis_prompt(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Convergence parsing
+# Synthesize (integration with convergence parsing)
 # ---------------------------------------------------------------------------
 
 def test_synthesize_converged(tmp_path):
@@ -177,7 +248,11 @@ def test_synthesize_not_converged(tmp_path):
     assert orch.current_content == "Revised doc"
 
 
-def test_synthesize_no_signal(tmp_path):
+# ---------------------------------------------------------------------------
+# Orchestrator.run() exit codes
+# ---------------------------------------------------------------------------
+
+def test_run_returns_0_on_convergence(tmp_path):
     doc = tmp_path / "doc.md"
     doc.write_text("original")
 
@@ -189,7 +264,58 @@ def test_synthesize_no_signal(tmp_path):
         output_dir=tmp_path / "out",
     )
 
-    fake_output = "Just some text with no convergence signal"
-    with patch.object(ClaudeRunner, "run", return_value=fake_output):
-        converged = orch._synthesize({"claude": "feedback"}, round_num=1)
-    assert converged is False
+    with patch.object(ClaudeRunner, "run", return_value="revised\nCONVERGED=yes"):
+        code = orch.run()
+    assert code == 0
+
+
+def test_run_returns_2_on_max_rounds(tmp_path):
+    doc = tmp_path / "doc.md"
+    doc.write_text("original")
+
+    orch = ReviewOrchestrator(
+        file_path=doc,
+        prompt_template="{file_path}{file_content}{context_files}",
+        synthesizer=ClaudeRunner(),
+        reviewers=[ClaudeRunner()],
+        output_dir=tmp_path / "out",
+        max_rounds=1,
+    )
+
+    with patch.object(ClaudeRunner, "run", return_value="revised\nCONVERGED=no"):
+        code = orch.run()
+    assert code == 2
+
+
+# ---------------------------------------------------------------------------
+# Retry logic
+# ---------------------------------------------------------------------------
+
+def test_fan_out_retries_on_failure(tmp_path):
+    doc = tmp_path / "doc.md"
+    doc.write_text("original")
+
+    orch = ReviewOrchestrator(
+        file_path=doc,
+        prompt_template="{file_path}{file_content}{context_files}",
+        synthesizer=ClaudeRunner(),
+        reviewers=[ClaudeRunner()],
+        output_dir=tmp_path / "out",
+    )
+
+    call_count = 0
+
+    def flaky_run(prompt, output_path, timeout=1200):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise RuntimeError("transient failure")
+        output_path.write_text("review output")
+        return "review output"
+
+    with patch.object(ClaudeRunner, "run", side_effect=flaky_run), \
+         patch("llm_review.llm_review.time.sleep"):  # don't actually wait
+        reviews = orch._fan_out_reviews(1)
+
+    assert call_count == 2
+    assert "claude" in reviews

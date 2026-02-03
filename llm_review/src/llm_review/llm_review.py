@@ -8,10 +8,13 @@ Uses existing CLI subscriptions (Claude Code, Codex, Copilot) — no API tokens.
 """
 
 import argparse
+import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +29,23 @@ except ModuleNotFoundError:
 
 
 # ---------------------------------------------------------------------------
+# Verbosity
+# ---------------------------------------------------------------------------
+
+_VERBOSITY = 0  # -1 = quiet, 0 = normal, 1 = verbose
+
+
+def _log(msg: str, level: int = 0) -> None:
+    """Print msg if current verbosity >= level. level: -1=always, 0=normal, 1=verbose."""
+    if _VERBOSITY >= level:
+        print(msg)
+
+
+def _log_err(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
 # LLM CLI runners
 # ---------------------------------------------------------------------------
 
@@ -33,10 +53,13 @@ class LLMRunner:
     """Base class for shelling out to an LLM CLI."""
 
     name: str = "base"
+    cli_cmd: str = ""
 
     def __init__(self, model: str | None = None, extra_args: list[str] | None = None):
         self.model = model
         self.extra_args = extra_args or []
+        if self.cli_cmd and not self._check_available(self.cli_cmd):
+            raise RuntimeError(f"{self.cli_cmd} CLI not found on PATH")
 
     def run(self, prompt: str, output_path: Path, timeout: int = 1200) -> str:
         raise NotImplementedError
@@ -48,10 +71,9 @@ class LLMRunner:
 
 class ClaudeRunner(LLMRunner):
     name = "claude"
+    cli_cmd = "claude"
 
     def run(self, prompt: str, output_path: Path, timeout: int = 1200) -> str:
-        if not self._check_available("claude"):
-            raise RuntimeError("claude CLI not found on PATH")
         cmd = [
             "claude", "-p", "--output-format", "text",
             "--allowedTools", "Read", "Glob", "Grep",
@@ -62,7 +84,6 @@ class ClaudeRunner(LLMRunner):
         # Strip ANTHROPIC_API_KEY so claude -p uses Max subscription auth
         # instead of falling back to API billing. See:
         # https://github.com/anthropics/claude-code/issues/3040
-        import os
         env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
         result = subprocess.run(
             cmd, input=prompt, capture_output=True, text=True, timeout=timeout,
@@ -76,10 +97,9 @@ class ClaudeRunner(LLMRunner):
 
 class CodexRunner(LLMRunner):
     name = "codex"
+    cli_cmd = "codex"
 
     def run(self, prompt: str, output_path: Path, timeout: int = 1200) -> str:
-        if not self._check_available("codex"):
-            raise RuntimeError("codex CLI not found on PATH")
         cmd = [
             "codex", "exec", "-", "-o", str(output_path),
             "--sandbox", "read-only",
@@ -99,10 +119,9 @@ class CodexRunner(LLMRunner):
 
 class CopilotRunner(LLMRunner):
     name = "copilot"
+    cli_cmd = "copilot"
 
     def run(self, prompt: str, output_path: Path, timeout: int = 1200) -> str:
-        if not self._check_available("copilot"):
-            raise RuntimeError("copilot CLI not found on PATH")
         # Copilot's -p takes the prompt as a string argument (no stdin support).
         # For long prompts, write to a temp file and tell copilot to read it.
         with tempfile.NamedTemporaryFile(
@@ -149,10 +168,10 @@ def load_config(config_path: Path | None) -> dict:
         else:
             return {}
     if not config_path.exists():
-        print(f"Warning: config file {config_path} not found, using defaults", file=sys.stderr)
+        _log_err(f"Warning: config file {config_path} not found, using defaults")
         return {}
     if tomllib is None:
-        print("Warning: tomllib/tomli not available, cannot parse config (Python 3.11+ or `pip install tomli`)", file=sys.stderr)
+        _log_err("Warning: tomllib/tomli not available, cannot parse config (Python 3.11+ or `pip install tomli`)")
         return {}
     with open(config_path, "rb") as f:
         return tomllib.load(f)
@@ -165,6 +184,28 @@ def make_runner(name: str, config: dict) -> LLMRunner:
     model = runner_config.get("model")
     extra_args = runner_config.get("extra_args", [])
     return runner_cls(model=model, extra_args=extra_args)
+
+
+_CONVERGENCE_RE = re.compile(r'^CONVERGED=(yes|no)\s*$', re.MULTILINE)
+
+
+def _parse_convergence(output: str) -> tuple[bool, str]:
+    """Parse convergence signal from synthesizer output.
+
+    Looks for CONVERGED=yes/no in the last 5 lines only, to avoid
+    false positives from quoted text in the document body.
+
+    Returns (converged: bool, document_text: str).
+    """
+    lines = output.rstrip().split('\n')
+    tail = '\n'.join(lines[-5:])
+    match = _CONVERGENCE_RE.search(tail)
+    if match:
+        converged = match.group(1) == "yes"
+        signal = f"CONVERGED={match.group(1)}"
+        doc_text = output.split(signal)[0].rstrip()
+        return converged, doc_text
+    return False, output.rstrip()
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +239,22 @@ class ReviewOrchestrator:
         # Keep original for diffing
         self.original_content = file_path.read_text()
         self.current_content = self.original_content
+
+    @staticmethod
+    def _deduplicate_names(reviewers: list[LLMRunner]) -> list[str]:
+        """Assign unique labels to reviewers, suffixing duplicates."""
+        counts: dict[str, int] = {}
+        labels: list[str] = []
+        for r in reviewers:
+            counts[r.name] = counts.get(r.name, 0) + 1
+        seen: dict[str, int] = {}
+        for r in reviewers:
+            if counts[r.name] > 1:
+                seen[r.name] = seen.get(r.name, 0) + 1
+                labels.append(f"{r.name}_{seen[r.name]}")
+            else:
+                labels.append(r.name)
+        return labels
 
     def _build_review_prompt(self) -> str:
         context_block = "\n\nYou have access to read files in the repository. Explore as needed."
@@ -237,46 +294,49 @@ class ReviewOrchestrator:
 
     def _fan_out_reviews(self, round_num: int) -> dict[str, str]:
         prompt = self._build_review_prompt()
+        _log(f"  Review prompt length: {len(prompt)} chars", level=1)
+        _log(f"  --- Review prompt ---\n{prompt}\n  --- End prompt ---", level=1)
         reviews: dict[str, str] = {}
+        labels = self._deduplicate_names(self.reviewers)
 
-        def run_one(reviewer: LLMRunner) -> tuple[str, str]:
-            out_path = self.output_dir / "reviews" / f"round{round_num}_{reviewer.name}.md"
-            print(f"  [{reviewer.name}] reviewing...")
-            output = reviewer.run(prompt, out_path, timeout=self.timeout)
-            print(f"  [{reviewer.name}] done ({len(output)} chars)")
-            return reviewer.name, output
+        def run_one(reviewer: LLMRunner, label: str) -> tuple[str, str]:
+            out_path = self.output_dir / "reviews" / f"round{round_num}_{label}.md"
+            _log(f"  [{label}] reviewing...")
+            last_err: Exception | None = None
+            for attempt in range(2):
+                try:
+                    output = reviewer.run(prompt, out_path, timeout=self.timeout)
+                    _log(f"  [{label}] done ({len(output)} chars)")
+                    return label, output
+                except Exception as e:
+                    last_err = e
+                    if attempt == 0:
+                        _log_err(f"  [{label}] failed ({e}), retrying in 5s...")
+                        time.sleep(5)
+            raise last_err  # type: ignore[misc]
 
         with ThreadPoolExecutor(max_workers=len(self.reviewers)) as pool:
-            futures = {pool.submit(run_one, r): r for r in self.reviewers}
+            futures = {pool.submit(run_one, r, l): l for r, l in zip(self.reviewers, labels)}
             for future in as_completed(futures):
                 try:
                     name, output = future.result()
                     reviews[name] = output
                 except Exception as e:
-                    reviewer = futures[future]
-                    print(f"  [{reviewer.name}] FAILED: {e}", file=sys.stderr)
+                    label = futures[future]
+                    _log_err(f"  [{label}] FAILED after retry: {e}")
 
         return reviews
 
     def _synthesize(self, reviews: dict[str, str], round_num: int) -> bool:
         prompt = self._build_synthesis_prompt(reviews)
+        _log(f"  Synthesis prompt length: {len(prompt)} chars", level=1)
+        _log(f"  --- Synthesis prompt ---\n{prompt}\n  --- End prompt ---", level=1)
         out_path = self.output_dir / "reviews" / f"round{round_num}_synthesis.md"
 
-        print(f"  [synthesizer:{self.synthesizer.name}] synthesizing...")
+        _log(f"  [synthesizer:{self.synthesizer.name}] synthesizing...")
         output = self.synthesizer.run(prompt, out_path, timeout=self.timeout)
 
-        # Parse convergence signal
-        converged = False
-        if "CONVERGED=yes" in output:
-            converged = True
-            # Strip the convergence line from the document
-            doc_text = output.split("CONVERGED=yes")[0].rstrip()
-        elif "CONVERGED=no" in output:
-            doc_text = output.split("CONVERGED=no")[0].rstrip()
-        else:
-            # No explicit signal — treat as not converged
-            doc_text = output.rstrip()
-
+        converged, doc_text = _parse_convergence(output)
         self.current_content = doc_text
 
         # Save current revision
@@ -285,32 +345,38 @@ class ReviewOrchestrator:
 
         return converged
 
-    def run(self) -> Path:
-        print(f"Starting multi-LLM review of {self.file_path}")
-        print(f"Synthesizer: {self.synthesizer.name}")
-        print(f"Reviewers: {', '.join(r.name for r in self.reviewers)}")
-        print(f"Max rounds: {self.max_rounds}")
-        print()
+    def run(self) -> int:
+        """Run the review loop. Returns exit code: 0=converged, 1=error, 2=not converged."""
+        _log(f"Starting multi-LLM review of {self.file_path}")
+        _log(f"Synthesizer: {self.synthesizer.name}")
+        _log(f"Reviewers: {', '.join(r.name for r in self.reviewers)}")
+        _log(f"Max rounds: {self.max_rounds}")
+        _log("")
 
         for round_num in range(1, self.max_rounds + 1):
-            print(f"=== Round {round_num}/{self.max_rounds} ===")
+            _log(f"=== Round {round_num}/{self.max_rounds} ===")
 
             reviews = self._fan_out_reviews(round_num)
             if not reviews:
-                print("No reviews collected — aborting.", file=sys.stderr)
-                break
+                _log_err("No reviews collected — aborting.")
+                return 1
 
             converged = self._synthesize(reviews, round_num)
 
             if converged:
-                print(f"\nConverged after {round_num} round(s).")
-                break
+                _log(f"\nConverged after {round_num} round(s).")
+                self._write_outputs(round_num)
+                return 0
             elif round_num == self.max_rounds:
-                print(f"\nMax rounds reached without full convergence.")
+                _log(f"\nMax rounds reached without full convergence.")
             else:
-                print(f"  Not yet converged — continuing to round {round_num + 1}.\n")
+                _log(f"  Not yet converged — continuing to round {round_num + 1}.\n")
 
-        # Write final outputs
+        self._write_outputs(self.max_rounds)
+        return 2
+
+    def _write_outputs(self, final_round: int) -> None:
+        # Write final document
         final_path = self.output_dir / "final.md"
         final_path.write_text(self.current_content)
 
@@ -333,20 +399,18 @@ class ReviewOrchestrator:
         summary_path.write_text(
             f"# Convergence Summary\n\n"
             f"- **File**: {self.file_path}\n"
-            f"- **Rounds**: {min(round_num, self.max_rounds)}\n"
+            f"- **Rounds**: {final_round}\n"
             f"- **Reviewers**: {', '.join(r.name for r in self.reviewers)}\n"
             f"- **Synthesizer**: {self.synthesizer.name}\n"
             f"- **Final output**: {final_path}\n"
             f"- **Diff**: {diff_path}\n"
         )
 
-        print(f"\nOutputs written to {self.output_dir}/")
-        print(f"  final.md            — revised document")
-        print(f"  changes.diff        — diff from original")
-        print(f"  convergence_summary.md")
-        print(f"  reviews/            — per-round reviewer outputs")
-
-        return final_path
+        _log(f"\nOutputs written to {self.output_dir}/")
+        _log(f"  final.md            — revised document")
+        _log(f"  changes.diff        — diff from original")
+        _log(f"  convergence_summary.md")
+        _log(f"  reviews/            — per-round reviewer outputs")
 
 
 # ---------------------------------------------------------------------------
@@ -354,10 +418,17 @@ class ReviewOrchestrator:
 # ---------------------------------------------------------------------------
 
 def main():
+    global _VERBOSITY
+
     parser = argparse.ArgumentParser(
         description="Multi-LLM review convergence tool",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
+            "Exit codes:\n"
+            "  0  Converged successfully\n"
+            "  1  Error (all reviewers failed, bad config, etc.)\n"
+            "  2  Max rounds reached without convergence\n"
+            "\n"
             "Example:\n"
             "  llm-review \\\n"
             "    --file docs/architecture.qmd \\\n"
@@ -386,8 +457,20 @@ def main():
                         help="Timeout per LLM call in seconds (default: 1200)")
     parser.add_argument("--config", type=Path, default=None,
                         help="TOML config file for model/args per runner (default: llm_review.toml if it exists)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Print config and prompt, then exit without making LLM calls")
+    verbosity = parser.add_mutually_exclusive_group()
+    verbosity.add_argument("--verbose", action="store_true",
+                           help="Print full prompts sent to LLMs")
+    verbosity.add_argument("--quiet", action="store_true",
+                           help="Suppress progress output; only print final output path")
 
     args = parser.parse_args()
+
+    if args.verbose:
+        _VERBOSITY = 1
+    elif args.quiet:
+        _VERBOSITY = -1
 
     if not args.file.exists():
         parser.error(f"File not found: {args.file}")
@@ -399,12 +482,39 @@ def main():
 
     config = load_config(args.config)
     template = args.prompt_template.read_text()
-    synthesizer = make_runner(args.synthesizer, config)
-    reviewers = [make_runner(name, config) for name in args.reviewers]
+
+    try:
+        synthesizer = make_runner(args.synthesizer, config)
+        reviewers = [make_runner(name, config) for name in args.reviewers]
+    except RuntimeError as e:
+        _log_err(f"Error: {e}")
+        sys.exit(1)
 
     if args.output_dir is None:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         args.output_dir = Path("llm_reviews") / timestamp
+
+    if args.dry_run:
+        print(f"File:           {args.file.resolve()}")
+        print(f"Prompt template:{args.prompt_template.resolve()}")
+        print(f"Synthesizer:    {synthesizer.name} (model={synthesizer.model})")
+        print(f"Reviewers:      {', '.join(r.name for r in reviewers)}")
+        print(f"Max rounds:     {args.max_rounds}")
+        print(f"Output dir:     {args.output_dir}")
+        print(f"Timeout:        {args.timeout}s")
+        print(f"Context files:  {args.context_files or '(none)'}")
+        print()
+        # Show the prompt that would be sent
+        content = args.file.read_text()
+        prompt = template.format(
+            file_path=str(args.file.resolve()),
+            file_content=content,
+            context_files="\n\nYou have access to read files in the repository. Explore as needed.",
+        )
+        print("--- Review prompt ---")
+        print(prompt)
+        print("--- End prompt ---")
+        sys.exit(0)
 
     orchestrator = ReviewOrchestrator(
         file_path=args.file,
@@ -417,7 +527,13 @@ def main():
         timeout=args.timeout,
     )
 
-    orchestrator.run()
+    try:
+        exit_code = orchestrator.run()
+    except Exception as e:
+        _log_err(f"Fatal error: {e}")
+        sys.exit(1)
+
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
