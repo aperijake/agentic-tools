@@ -1,0 +1,14 @@
+# Model and CLI options per runner.
+# extra_args are appended verbatim to the CLI command.
+
+[runners.claude]
+model = "claude-opus-4-5-20251101"
+extra_args = []
+
+[runners.codex]
+model = "gpt-5.2-codex"
+extra_args = ["-c", 'model_reasoning_effort="xhigh"']
+
+[runners.copilot]
+model = "gemini-3-pro-preview"
+extra_args = []
