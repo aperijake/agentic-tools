@@ -143,7 +143,7 @@ RUNNERS: dict[str, type[LLMRunner]] = {
 def load_config(config_path: Path | None) -> dict:
     """Load TOML config file. Returns empty dict if no config."""
     if config_path is None:
-        default = Path("scripts/llm_review.toml")
+        default = Path("llm_review.toml")
         if default.exists():
             config_path = default
         else:
@@ -359,9 +359,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Example:\n"
-            "  python scripts/llm_review.py \\\n"
+            "  llm-review \\\n"
             "    --file docs/architecture.qmd \\\n"
-            "    --prompt-template scripts/review_prompt_template.md \\\n"
+            "    --prompt-template review_prompt.md \\\n"
             "    --reviewers claude codex copilot \\\n"
             "    --synthesizer claude \\\n"
             "    --max-rounds 3\n"
@@ -385,7 +385,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=1200,
                         help="Timeout per LLM call in seconds (default: 1200)")
     parser.add_argument("--config", type=Path, default=None,
-                        help="TOML config file for model/args per runner (default: scripts/llm_review.toml if it exists)")
+                        help="TOML config file for model/args per runner (default: llm_review.toml if it exists)")
 
     args = parser.parse_args()
 
